@@ -14,12 +14,12 @@ class ExpLogger:
     실험 정보, 학습 로그, 평가 결과를 구조화된 형식으로 저장합니다.
     """
     
-    def __init__(self):
+    def __init__(self, log_dir: str = None):
         # 실험 시작 시간으로 고유한 실험 ID 생성
         self.exp_id = datetime.now().strftime("%Y%m%d_%H%M%S")
         
         # 로그 디렉토리 생성
-        self.log_dir = os.path.join('./taa/_experiments', self.exp_id)
+        self.log_dir = log_dir or os.path.join('./taa/_experiments', self.exp_id)
         os.makedirs(self.log_dir, exist_ok=True)
         
         # 체크포인트 디렉토리 생성

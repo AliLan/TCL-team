@@ -14,28 +14,35 @@ import math
 class DADDataset(Dataset):
     """DAD (Driver Accident Dataset) 데이터셋을 위한 PyTorch Dataset 클래스"""
     
-    def __init__(self, root_path: str, split: str = 'training', transform=None, img_size: Tuple[int, int] = (640, 640)):
+    def __init__(self, root_path: str, split: str = 'training', transform=None, img_size: Tuple[int, int] = (640, 640),
+                 list_file: str = None, augment: bool = None):
         """
         Args:
             root_path (str): 데이터셋의 루트 경로 (e.g., ./data/DAD/)
-            split (str): 'training' 또는 'testing'
+            split (str): frames 아래 폴더 이름, 'training' 또는 'testing'
             transform: 커스텀 transform이 필요한 경우 지정
             img_size (tuple): 이미지 크기 (height, width)
-            detection (bool): use or not the pre-extracted detection from YOLOv10
+            list_file (str): optional text file, one clip per line as 'positive/000123'.
+                Only the listed clips of `split` are used (train/val split of the training folder).
+            augment (bool): flip + color jitter. Defaults to split == 'training'.
         """
         self.root_path = root_path
         self.split = split
         self.n_frames = 100  # 각 비디오는 100 프레임으로 구성
         self.toa = 90.  # Changed to float to match HDF5 version
-        
+        self.list_file = list_file
+        self.augment = (split == 'training') if augment is None else bool(augment)
+
         # Transform 설정
         self.transform = transform
         if transform is None:
-            self.transform = VideoTransformTrain(size=img_size) if split == 'training' else VideoTransformVal(size=img_size)
-        
+            self.transform = VideoTransformTrain(size=img_size) if self.augment else VideoTransformVal(size=img_size)
+
         # 비디오 경로 리스트 생성
         self.videos: List[Tuple[str, bool]] = []  # (video_id, is_positive)
         self._load_video_list()
+        if list_file:
+            self._apply_list_file(list_file)
     
         # annotation 캐시
         self.annotations: Dict[str, List] = {}
@@ -61,7 +68,23 @@ class DADDataset(Dataset):
         # number of negative videos
         self.n_videos = len(self.videos)
         self.n_neg_videos = self.n_videos - self.n_pos_videos
-    
+
+    def _apply_list_file(self, list_file: str):
+        """Keep only the clips named in list_file (lines like 'positive/000123')."""
+        with open(list_file, 'r', encoding='utf-8') as f:
+            wanted = {line.strip() for line in f if line.strip()}
+        have = {f"{'positive' if p else 'negative'}/{v}" for v, p in self.videos}
+        missing = sorted(wanted - have)
+        if missing:
+            raise FileNotFoundError(
+                f"{len(missing)} clips in {list_file} are not under frames/{self.split}, e.g. {missing[:3]}")
+        # positives first, same order as _load_video_list, so n_pos_videos stays valid
+        self.videos = [(v, p) for v, p in self.videos
+                       if f"{'positive' if p else 'negative'}/{v}" in wanted]
+        self.n_pos_videos = sum(1 for _, p in self.videos if p)
+        self.n_videos = len(self.videos)
+        self.n_neg_videos = self.n_videos - self.n_pos_videos
+
     def _load_annotations(self):
         """Positive 비디오의 annotation 파일들을 프레임 단위로 로드하여 저장"""
         self.annotations = {}  # 비디오별 annotation을 저장할 딕셔너리
@@ -129,21 +152,77 @@ class DADDataset(Dataset):
             frame = Image.open(frame_path).convert('RGB')
             frames.append(frame)
         
+        orig_w, orig_h = frames[0].size  # PIL size is (width, height)
+        out_h, out_w = self.transform.size
+        
         # Transform 적용 (모든 프레임에 동일한 augmentation)
         frames = self.transform(frames)  # (T, C, H, W)
+        flip = bool(getattr(self.transform, 'last_params', {}).get('flip', False))
         
         result = {
             'frames': frames,
             'video_id': video_id,
             'toa': 90. if is_positive else 101.,  # Changed to float to match HDF5 version
             'is_positive': is_positive,
+            'orig_size': (orig_w, orig_h),
+            'input_size': (out_w, out_h),
+            'resize': 'stretch',
         }
         
-        # Positive 비디오의 경우 annotation 추가
+        # Positive 비디오의 경우 annotation 추가. 缩放副本，不改磁盘上的标注。
         if is_positive and video_id in self.annotations:
-            result['annotations'] = self.annotations[video_id]
+            scaled = self._scale_annotations(
+                self.annotations[video_id], orig_w, orig_h, out_w, out_h, flip
+            )
+            result['annotations'] = scaled
+            if not DADDataset._logged_geometry:
+                self._log_geometry(video_id, orig_w, orig_h, out_w, out_h, flip, scaled)
+                DADDataset._logged_geometry = True
         
         return result
+
+    _logged_geometry = False
+
+    @staticmethod
+    def _scale_annotations(annotations, orig_w, orig_h, out_w, out_h, flip):
+        """Map original xyxy boxes onto the stretched model frame."""
+        sx = out_w / float(orig_w)
+        sy = out_h / float(orig_h)
+        scaled = {}
+        for frame_idx, objs in annotations.items():
+            new_objs = []
+            for obj in objs:
+                x1, y1, x2, y2 = obj['bbox']
+                x1, x2 = x1 * sx, x2 * sx
+                y1, y2 = y1 * sy, y2 * sy
+                if flip:
+                    x1, x2 = out_w - x2, out_w - x1
+                x1 = min(max(x1, 0.0), float(out_w))
+                x2 = min(max(x2, 0.0), float(out_w))
+                y1 = min(max(y1, 0.0), float(out_h))
+                y2 = min(max(y2, 0.0), float(out_h))
+                copied = dict(obj)
+                copied['bbox'] = [x1, y1, x2, y2]
+                new_objs.append(copied)
+            scaled[frame_idx] = new_objs
+        return scaled
+
+    def _log_geometry(self, video_id, orig_w, orig_h, out_w, out_h, flip, scaled):
+        raw = self.annotations[video_id]
+        raw_boxes = [obj['bbox'] for objs in raw.values() for obj in objs]
+        new_boxes = [obj['bbox'] for objs in scaled.values() for obj in objs]
+        print(
+            f"原始图像尺寸 {orig_w}x{orig_h}\n"
+            f"实际输入尺寸 {out_w}x{out_h}\n"
+            f"resize / letterbox 类型 stretch torchvision.functional.resize，不是 letterbox\n"
+            f"sx {out_w / orig_w:.6f} sy {out_h / orig_h:.6f} flip {flip}\n"
+            f"标注格式 xyxy\n"
+            f"标注转换前范围 x [{min(b[0] for b in raw_boxes):.1f}, {max(b[2] for b in raw_boxes):.1f}] "
+            f"y [{min(b[1] for b in raw_boxes):.1f}, {max(b[3] for b in raw_boxes):.1f}]\n"
+            f"标注转换后范围 x [{min(b[0] for b in new_boxes):.1f}, {max(b[2] for b in new_boxes):.1f}] "
+            f"y [{min(b[1] for b in new_boxes):.1f}, {max(b[3] for b in new_boxes):.1f}]",
+            flush=True,
+        )
 
 def create_weighted_sampler(dataset: DADDataset) -> WeightedRandomSampler:
     """클래스 불균형을 해결하기 위한 WeightedRandomSampler를 생성합니다.
@@ -261,18 +340,27 @@ def create_dad_loader(
     drop_last: bool = True,
     sampler = None,
     world_size = None,
-    rank = None
+    rank = None,
+    list_file: str = None,
+    augment: bool = None,
 ) -> DataLoader:
-    """분산 학습 환경에서 클래스 불균형을 해결하는 DataLoader를 생성합니다."""
-    
+    """분산 학습 환경에서 클래스 불균형을 해결하는 DataLoader를 생성합니다.
+
+    The class-balanced weighted sampler is used only for augmented (training) loaders,
+    so a validation loader built from the training folder (augment=False) reads every
+    clip exactly once, in order.
+    """
+
     dataset = DADDataset(
         root_path=root_path,
         split=split,
-        img_size=img_size
+        img_size=img_size,
+        list_file=list_file,
+        augment=augment,
     )
-    
+
     # sampler가 직접 전달되지 않은 경우
-    if sampler is None and split == 'training':
+    if sampler is None and dataset.augment:
         if world_size is not None and rank is not None:
             # 분산 학습 환경에서는 DistributedWeightedSampler 사용
             sampler = DistributedWeightedSampler(

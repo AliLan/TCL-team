@@ -26,12 +26,47 @@ YOLOv10_feature_mapping = {
     'yolov10x': [[640, 20, 20], [320, 80, 80], [640, 40, 40], [640, 20, 20], [5, 8, 8], [10, 8, 8], [10, 8, 8]],
 }
 
+
+class ObjectSelfAttention(nn.Module):
+    """Track B: one masked self-attention layer over the objects of each clip in a frame.
+
+    Pre-norm residual block, x + W_o · MHA(LN(x)), with W_o zero-initialised so the block
+    is an exact identity at the start of training. Objects only attend to objects of the
+    same clip (key_padding_mask), padded slots stay zero.
+    """
+    def __init__(self, dim: int, num_heads: int = 4, dropout: float = 0.0):
+        super().__init__()
+        assert dim % num_heads == 0, f"dim {dim} must be divisible by num_heads {num_heads}"
+        self.norm = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        nn.init.zeros_(self.attn.out_proj.weight)
+        nn.init.zeros_(self.attn.out_proj.bias)
+        self.last_entropy = None
+
+    def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        # x: (B, N, C), valid: (B, N) bool
+        has_obj = valid.any(dim=1)
+        if not bool(has_obj.any()):
+            return x
+        # a clip with no objects would mask every key (NaN); give it a dummy key, output is masked anyway
+        kpm = ~valid
+        kpm[~has_obj, 0] = False
+        h = self.norm(x)
+        out, w = self.attn(h, h, h, key_padding_mask=kpm, need_weights=True, average_attn_weights=True)
+        with torch.no_grad():
+            ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()).sum(-1)  # (B, N)
+            n = valid.sum(1, keepdim=True).clamp_min(1)
+            self.last_entropy = float(((ent * valid).sum() / n.sum()).item())
+        return (x + out) * valid.unsqueeze(-1).to(x.dtype)
+
+
 class YOLOv10TAADetectionModel(nn.Module):
     """
-    YOLOv10 기반 TAA 모델  
+    YOLOv10 기반 TAA 모델
     옵션에 따라, obj_feats 구성을 위한 feature branch를 선택할 수 있습니다.
     """
-    def __init__(self, yolo_id='yolov10x', yolo_ft='None', conf_thresh=0.10, buffer_size=10, obj_feats_mode='backbone'):
+    def __init__(self, yolo_id='yolov10x', yolo_ft='None', conf_thresh=0.10, buffer_size=10, obj_feats_mode='backbone',
+                 obj_self_attn: bool = False, obj_self_attn_heads: int = 4, grad_checkpoint: bool = False):
         super().__init__()
 
         # 1. Base detector initialization
@@ -147,7 +182,11 @@ class YOLOv10TAADetectionModel(nn.Module):
             nn.SiLU(inplace=True),
             TransformerLayer(c=self.fused_channel_sum // 2, num_heads=8)
         )
-        
+
+        # Track B. Only built when enabled, so baseline parameters and RNG use are unchanged.
+        self.obj_self_attn = (ObjectSelfAttention(self.fused_channel_sum // 2, num_heads=obj_self_attn_heads)
+                              if obj_self_attn else None)
+
         self.AttFusion = AttentionFusion(
             scene_dim=self.feature_mapping[0][0],
             obj_dim=self.fused_channel_sum // 2,
@@ -175,6 +214,51 @@ class YOLOv10TAADetectionModel(nn.Module):
         
         self._features = {}
         self._register_hooks()  # hooks 등록 (기존과 동일)
+
+        # Memory: the object branch keeps RoI activations of up to 20 boxes x 4 feature
+        # levels for each of the 100 frames until backward (~11 GB at batch 1). With
+        # grad_checkpoint they are recomputed in backward instead; gradients are identical.
+        self.grad_checkpoint = grad_checkpoint
+        branch_mods = [getattr(self, n) for n in ('backbone_channel_reduction', 'p3_channel_reduction',
+                                                  'p4_channel_reduction', 'p5_channel_reduction')
+                       if hasattr(self, n)] + [self.fuse_features]
+        self._branch_bns = [m for mod in branch_mods for m in mod.modules()
+                            if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+
+    def _object_branch(self, features, rois):
+        reduced_feats = []
+        if 0 in self.used_indices:
+            reduced_feats.append(self.backbone_channel_reduction(self.roi_align_backbone(features[0], rois)))
+        if 1 in self.used_indices:
+            reduced_feats.append(self.p3_channel_reduction(self.roi_align_p3(features[1], rois)))
+        if 2 in self.used_indices:
+            reduced_feats.append(self.p4_channel_reduction(self.roi_align_p4(features[2], rois)))
+        if 3 in self.used_indices:
+            reduced_feats.append(self.p5_channel_reduction(self.roi_align_p5(features[3], rois)))
+        obj_feats = torch.cat(reduced_feats, dim=1)
+        obj_feats = self.fuse_features(obj_feats)
+        return self.mean_pool(obj_feats).squeeze(-1).squeeze(-1)
+
+    def _checkpointed_object_branch(self, features, rois):
+        from torch.utils.checkpoint import checkpoint
+        keys = sorted(features)
+        calls = {'n': 0}
+
+        def run(rois_, *maps):
+            calls['n'] += 1
+            recompute = calls['n'] > 1
+            if recompute:  # BN running stats were already updated in the first pass
+                saved = [bn.momentum for bn in self._branch_bns]
+                for bn in self._branch_bns:
+                    bn.momentum = 0.0
+            try:
+                return self._object_branch(dict(zip(keys, maps)), rois_)
+            finally:
+                if recompute:
+                    for bn, m in zip(self._branch_bns, saved):
+                        bn.momentum = m
+
+        return checkpoint(run, rois, *[features[k] for k in keys], use_reentrant=False)
 
     def forward(self, x):
         """
@@ -258,29 +342,11 @@ class YOLOv10TAADetectionModel(nn.Module):
             else:
                 rois = torch.empty((0, 5), device=x.device)
             
-            # 각 branch에 대해 ROIAlign 및 채널 축소 수행
-            reduced_feats = []
-            if 0 in self.used_indices:
-                feat = self.roi_align_backbone(features[0], rois)
-                feat = self.backbone_channel_reduction(feat)
-                reduced_feats.append(feat)
-            if 1 in self.used_indices:
-                feat = self.roi_align_p3(features[1], rois)
-                feat = self.p3_channel_reduction(feat)
-                reduced_feats.append(feat)
-            if 2 in self.used_indices:
-                feat = self.roi_align_p4(features[2], rois)
-                feat = self.p4_channel_reduction(feat)
-                reduced_feats.append(feat)
-            if 3 in self.used_indices:
-                feat = self.roi_align_p5(features[3], rois)
-                feat = self.p5_channel_reduction(feat)
-                reduced_feats.append(feat)
-            
-            # Concatenate 후 fusion
-            obj_feats = torch.cat(reduced_feats, dim=1)
-            obj_feats = self.fuse_features(obj_feats)
-            obj_feats = self.mean_pool(obj_feats).squeeze(-1).squeeze(-1)
+            # 각 branch에 대해 ROIAlign 및 채널 축소 수행 (+ CBAM fusion, mean pool)
+            if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+                obj_feats = self._checkpointed_object_branch(features, rois)
+            else:
+                obj_feats = self._object_branch(features, rois)
             
             # 좌표 임베딩 및 feature fusion
             batch_coords = []
@@ -306,7 +372,10 @@ class YOLOv10TAADetectionModel(nn.Module):
                     batch_obj_feats[b, :num_valid] = obj_feats[start_idx:end_idx]
                     attention_mask[b, :num_valid] = True
                     start_idx = end_idx
-            
+
+            if self.obj_self_attn is not None:
+                batch_obj_feats = self.obj_self_attn(batch_obj_feats, attention_mask)
+
             fused_feat, obj_attn = self.AttFusion(
                 scene_feat,           # (B, scene_dim)
                 batch_obj_feats,      # (B, MAX_DETECTIONS, obj_dim)
@@ -494,7 +563,9 @@ class YOLOv10TAADetectionModel(nn.Module):
                 module.train(mode)
                 for param in module.parameters():
                     param.requires_grad = True
-            elif name == 'detector':
+            else:
+                # YOLOv10.train() launches a detector run. Freeze the inner network instead.
+                module.model.eval()
                 for param in module.parameters():
                     param.requires_grad = False
 
@@ -674,7 +745,8 @@ class AdaLEA(nn.Module):
                  lambda_attn: float = 0.1, 
                  fps: float = 10.0, 
                  iou_thresh: float = 0.3,
-                 gamma: float = 5.0):
+                 gamma: float = 5.0,
+                 focal_gamma: float = 0.0):
         super().__init__()
         self.ce = nn.CrossEntropyLoss(reduction='none')
         self.lambda_temporal = lambda_temporal
@@ -682,7 +754,18 @@ class AdaLEA(nn.Module):
         self.fps = fps
         self.iou_thresh = iou_thresh
         self.gamma = gamma
+        # Track A: each frame's term is multiplied by (1 - p_t)^focal_gamma, p_t = prob of the true class.
+        # focal_gamma = 0 gives exactly the original AdaLEA.
+        self.focal_gamma = float(focal_gamma)
         self.last_mtta = 0.0
+        self.reset_epoch_stats()
+
+    def reset_epoch_stats(self):
+        self.epoch_stats = {
+            'frames_pos_gt': 0,
+            'frames_pos_and_neg': 0,
+            'frames_attn_nonzero': 0,
+        }
         
     def forward(self, predictions: Dict, batch: Dict) -> Dict[str, torch.Tensor]:
         # Unpack predictions
@@ -722,8 +805,8 @@ class AdaLEA(nn.Module):
             # For positive samples (accident videos)
             if batch['is_positive'][b].item() == 1:
                 toa = batch['toa'][b]  # Accident time (a scalar)
-                # Retrieve previous MTTA (Φ(e-1)); default to 0.0 if not provided.
-                mtta = batch.get('prev_mtta', 0.0)
+                # Φ(e-1): batch may override, otherwise use the value set after the previous epoch.
+                mtta = batch['prev_mtta'] if 'prev_mtta' in batch else self.last_mtta
                 mtta = torch.tensor(mtta, device=pred_batch.device, dtype=torch.float32)
                 
                 # Compute probabilities from logits
@@ -743,6 +826,8 @@ class AdaLEA(nn.Module):
                 
                 # AdaLEA loss for positive sample: -α · log(r)
                 pos_loss = -alpha * torch.log(r + eps)
+                if self.focal_gamma > 0:
+                    pos_loss = pos_loss * (1 - r).pow(self.focal_gamma)
                 ce_loss[b] = pos_loss.mean()
                 
                 # ---------------------------
@@ -775,6 +860,13 @@ class AdaLEA(nn.Module):
                                 
                                 if len(gt_boxes) > 0:
                                     gt_boxes = torch.tensor(gt_boxes, device=pred_boxes.device, dtype=pred_boxes.dtype)
+                                    self.epoch_stats['frames_pos_gt'] += 1
+                                    with torch.no_grad():
+                                        det_iou = box_iou(pred_boxes.detach(), gt_boxes)
+                                        matched = det_iou.max(dim=1).values > self.iou_thresh
+                                        if bool(matched.any()) and bool((~matched).any()):
+                                            self.epoch_stats['frames_pos_and_neg'] += 1
+                                    # Sa/Sna are MHA attention scores, not detector confidence.
                                     frame_attn_loss = accident_attention_loss(
                                         attn_weights=curr_attn,
                                         pred_boxes_xyxy=pred_boxes,
@@ -782,6 +874,7 @@ class AdaLEA(nn.Module):
                                         eps=self.iou_thresh
                                     )
                                     if frame_attn_loss.item() != 0.0:
+                                        self.epoch_stats['frames_attn_nonzero'] += 1
                                         frame_attn_losses.append(frame_attn_loss)
                         if frame_attn_losses:
                             attn_loss[b] = torch.stack(frame_attn_losses).mean()
@@ -793,6 +886,8 @@ class AdaLEA(nn.Module):
                 r = probs[:, 1]
                 # AdaLEA loss for negatives: -log(1 - r)
                 neg_loss = -torch.log(1 - r + eps)
+                if self.focal_gamma > 0:
+                    neg_loss = neg_loss * r.pow(self.focal_gamma)
                 ce_loss[b] = neg_loss.mean()
                 
                 # ---------------------------
@@ -845,6 +940,9 @@ def accident_attention_loss(
     # GT box가 없을 경우 처리
     if gt_boxes_xyxy.size(0) == 0:
         return torch.tensor(0.0, device=device, requires_grad=True)
+    # No predictions at all: nothing to rank.
+    if pred_boxes_xyxy.size(0) == 0:
+        return torch.tensor(0.0, device=device, requires_grad=True)
 
     # 1. Calculate IoU matrix
     try:
@@ -884,18 +982,31 @@ def accident_attention_loss(
     if not matched_pred_indices:
         return torch.tensor(0.0, device=device, requires_grad=True)
     
+    # 3. Pairwise hinge on MHA scores Sa/Sna; math unchanged.
+    # torch.tensor([]) defaults to float32 and cannot index, so handle the
+    # all-matched (no negative) case before any tensor indexing.
+    matched_set = set(matched_pred_indices)
+    unmatched_list = [
+        i for i in range(pred_boxes_xyxy.size(0)) if i not in matched_set
+    ]
+    if len(unmatched_list) == 0:
+        return torch.tensor(0.0, device=device, requires_grad=True)
+
     try:
         # 3. Calculate ranking loss
-        matched_pred_indices = torch.tensor(matched_pred_indices, device=device)
-        unmatched_pred_indices = torch.tensor(
-            [i for i in range(len(pred_boxes_xyxy)) if i not in matched_pred_indices], 
-            device=device
+        matched_pred_indices = torch.tensor(
+            matched_pred_indices, device=device, dtype=torch.long
         )
-        
+        unmatched_pred_indices = torch.tensor(
+            unmatched_list, device=device, dtype=torch.long
+        )
+        assert matched_pred_indices.dtype == torch.long
+        assert unmatched_pred_indices.dtype == torch.long
+
         # Get attention scores for matched and unmatched predictions
         matched_scores = attn_weights[matched_pred_indices]      # (K,) where K is number of matches
         unmatched_scores = attn_weights[unmatched_pred_indices]  # (N-K,)
-        
+
         # Compute pairwise ranking loss
         loss = torch.tensor(0.0, device=device)
         if len(unmatched_scores) > 0:  # Only if there are unmatched objects
@@ -905,17 +1016,17 @@ def accident_attention_loss(
                 ranking_diffs = margin - (matched_score - unmatched_scores)
                 ranking_loss = torch.relu(ranking_diffs).mean()
                 loss = loss + ranking_loss
-            
+
             # Normalize by number of matched objects
             loss = loss / len(matched_scores)
-        
+
         return loss
-        
+
     except Exception as e:
-        print(f"[Error] Ranking loss calculation failed: {e}")
-        print(f"matched_pred_indices: {matched_pred_indices}")
-        print(f"unmatched_pred_indices: {unmatched_pred_indices}")
-        print(f"attn_weights shape: {attn_weights.shape}")
+        print(f"[Error] Ranking loss calculation failed (unexpected): {e}")
+        print(f"matched dtype/shape: {matched_pred_indices.dtype}/{tuple(matched_pred_indices.shape)}")
+        print(f"unmatched dtype/shape: {unmatched_pred_indices.dtype}/{tuple(unmatched_pred_indices.shape)}")
+        print(f"attn_weights shape: {tuple(attn_weights.shape)}")
         return torch.tensor(0.0, device=device, requires_grad=True)
 
 

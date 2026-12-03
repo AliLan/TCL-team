@@ -75,6 +75,7 @@ class VideoTransform:
         """
         # 모든 프레임에 적용할 augmentation 파라미터 생성
         params = self._get_params()
+        self.last_params = params
         
         # Transform 적용
         transformed_frames = []
