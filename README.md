@@ -1,132 +1,196 @@
-# RARE: Real-time Accident Anticipation with Reused Embeddings
+# Reproducing and Extending RARE for Real-Time Traffic Accident Anticipation
 
-![Architecture](./docs/Architecture.png)
+**CECS 551 Advanced Artificial Intelligence, Fall 2026, CSULB · Team TCL**
+Lihua Lan, Christopher Escobar, Thuan Nguyen
 
-This repository contains the official source code for the paper **"RARE: Real-time Accident Anticipation with Reused Embeddings"** (ICIP 2025).
+This repository reproduces **RARE** (Real-time Accident anticipation with Reused Embeddings),
+from *Real-time Traffic Accident Anticipation with Feature Reuse* (Song & Lee, ICIP 2025,
+[arXiv:2505.17449](https://arxiv.org/abs/2505.17449)), on the
+Dashcam Accident Dataset (DAD), fixes issues we found in the official code, and tests two
+extensions:
 
-RARE is a lightweight and efficient framework for traffic accident anticipation, designed for real-time performance in autonomous driving and ADAS. It achieves state-of-the-art accuracy while significantly reducing computational latency by reusing intermediate features from a single pre-trained YOLOv10 object detector.
+- **Track A:** focal loss on top of the AdaLEA anticipation loss
+- **Track B:** a learned, per-clip object self-attention layer in place of the attention ranking loss
 
-## Key Features
+We also rerun the paper's Table 3 ablations (without the ranking loss L_R, without backbone
+features, without neck features).
 
-- **Real-Time Performance**: Achieves 73.3 FPS (13.6ms per frame) on an NVIDIA RTX 6000 Ada, making it suitable for safety-critical applications.
-- **High Accuracy**: Attains state-of-the-art Average Precision (AP) on standard benchmarks like DAD and CCD.
-- **Efficient Design**: Eliminates the need for heavy modules like optical flow or separate feature extractors by directly leveraging features from the object detector.
-- **Enhanced Interpretability**: Introduces an **Attention Score Ranking Loss** that explicitly guides the model to focus on accident-relevant objects, improving transparency and reliability.
-- **End-to-End Framework**: Integrates a pre-trained YOLOv10 for object detection and a GRU-based temporal model for accident prediction.
+The model code builds on the authors' implementation,
+[Songinpyo/RARE-ICIP2025](https://github.com/Songinpyo/RARE-ICIP2025) at commit `179e3b4`.
+The first commit of this repository is an unmodified copy of that code, so `git diff 93cac8e`
+shows exactly what we changed. The original README is kept in
+[`docs/RARE_upstream_README.md`](docs/RARE_upstream_README.md).
 
-## Project Structure
+## Main results (DAD test set, 466 clips)
+
+20 epochs per run on one NVIDIA RTX 5070, batch size 2. The epoch is chosen on our validation
+split and the test set is scored once.
+
+| Run | Test AP | Test mTTA (s) | Paper AP / mTTA |
+|---|---|---|---|
+| RARE baseline (seed 0) | **0.622** | 2.34 | 62.2 / 2.51 |
+| RARE baseline (seed 1) | 0.555 | 3.12 | 62.2 / 2.51 |
+| Track A: + focal loss | 0.607 | 2.33 | — |
+| Track B: learned self-attention, no L_R | 0.424 | 3.58 | — |
+| Track A + B | 0.464 | 3.54 | — |
+| Table 3 (b): w/o L_R | 0.471 | 3.32 | 56.3 / 2.53 |
+| Table 3 (c): w/o F_backbone | 0.585 | 2.58 | 54.0 / 2.58 |
+| Table 3 (d): w/o F_neck | 0.586 | 2.58 | 56.0 / 2.52 |
+
+Speed at batch size 1: 20.7 ms/frame for the full model (FP32), of which 15.6 ms is the
+YOLOv10x detector, on an RTX 5070. The paper reports 13.6 ms/frame on an RTX 6000 Ada.
+
+The full tables, including validation scores, TTA at 80% recall and results without the 17 dark
+test clips, are in [`results/RESULTS.md`](results/RESULTS.md).
+
+## What we changed in the official code
+
+| # | Official code | This repository | File |
+|---|---|---|---|
+| 1 | Ground-truth boxes stay at the original video resolution and are compared with 640×640 detections, so only 0.6% of boxes match and L_R has almost no effect | Boxes are scaled to 640×640 per clip and flipped together with the image (85% match) | `taa/dataset/DAD.py` |
+| 2 | Best epoch is picked on the test set | 193-clip validation split carved from the training set; epoch picked on validation, test scored once; LR scheduler uses validation loss | `taa/_taa_tools/make_dad_split.py`, `taa/data_splits/`, `main_taa.py` |
+| 3 | AdaLEA's Φ(e−1) is always 0 | Uses the previous epoch's validation mTTA, as the paper describes | `taa/model/taa_yolov10.py` |
+| 4 | — | Option for focal loss (Track A): `loss.focal_gamma` | `taa/model/taa_yolov10.py` |
+| 5 | — | Option for masked per-clip object self-attention (Track B): `model.obj_self_attn` | `taa/model/taa_yolov10.py` |
+| 6 | — | Table 3 ablations through `model.obj_feats_mode` and `loss.lambda_attn` | `taa/model/taa_yolov10.py` |
+| 7 | — | Resumable training (`latest.pth`, `best_model.pth`), gradient checkpointing, per-epoch logs | `main_taa.py`, `taa/util/logger.py` |
+| 8 | — | Batch-1 evaluation that saves per-clip scores; speed benchmark | `eval_ckpt.py`, `taa/_taa_tools/bench_speed.py` |
+
+Other differences from the paper: batch size 2 on one GPU (the paper uses 4), a fixed 20-epoch
+schedule, and a newer PyTorch version than the one pinned in `requirements.txt`.
+
+## Repository layout
 
 ```
-Yolov10-TAA/
-├───main_taa.py             # Main script for single-GPU training
-├───main_taa_ddp.py         # Main script for Distributed Data Parallel (DDP) training
-├───evaluate_taa.py         # Script for model evaluation
-├───taa/
-│   ├───configs/            # Configuration files for datasets and models
-│   ├───dataset/            # Dataset loaders (DAD, CCD)
-│   ├───model/              # Model implementations (RARE, YOLOv10 integration)
-│   └───util/               # Utility scripts (metrics, logging)
-└───ultralytics/            # YOLOv10 submodule
+.
+├── main_taa.py                  # training (single GPU); takes a YAML config
+├── eval_ckpt.py                 # evaluate one checkpoint: AP, mTTA, TTA@R80, per-clip scores
+├── taa/
+│   ├── configs/taa_DAD_colab.yaml   # config used for all our runs
+│   ├── data_splits/             # our train / val lists and the 17 dark test clips
+│   ├── dataset/                 # DAD and CCD loaders
+│   ├── model/taa_yolov10.py     # RARE model, losses, Track A and Track B
+│   ├── util/                    # metrics and logging
+│   └── _taa_tools/              # split, speed benchmark, dataset helpers
+├── ultralytics/                 # modified YOLOv10 used as the detector (from the official repo)
+├── tests/test_colab_changes.py  # unit checks for our changes
+├── notebooks/RARE_Colab_Reproduction_v2.ipynb   # end-to-end Colab pipeline
+├── scripts/
+│   ├── extract_frames.py        # DAD/CCD videos → frame folders
+│   ├── run_queue.ps1            # runs all 8 experiments in sequence on a local Windows GPU
+│   └── summarize.py             # builds results/RESULTS.md and results.csv
+├── results/
+│   ├── RESULTS.md, results.csv  # summary tables
+│   ├── experiments/<run>/       # config, per-epoch metrics, test result, speed
+│   └── phase3_eda/              # dataset analysis figures and statistics
+└── docs/                        # architecture figure and the original README
 ```
 
-## Getting Started
+## Reproducing the results
 
 ### 1. Prerequisites
 
-- Python 3.8+
-- PyTorch 2.0+
-- CUDA-enabled GPU
+- Python 3.10 or newer, an NVIDIA GPU with at least 16 GB of memory (we used an RTX 5070 locally
+  and an L4 on Colab; a T4 is too slow, about 7 hours per epoch)
+- About 25 GB of disk space for the extracted DAD frames
+- `ffmpeg` (Colab has it), or OpenCV for `scripts/extract_frames.py`
 
-### 2. Installation
-
-Clone the repository and install the required packages:
-
-```bash
-git clone https://github.com/your-username/Yolov10-TAA.git
-cd Yolov10-TAA
-pip install -r requirements.txt
-```
-
-### 3. Datasets
-
-This project supports the following datasets for traffic accident anticipation:
-- **DAD (Dashcam Accident Dataset)**
-- **CCD (Car Crash Dataset)**
-
-Please download the datasets and place them in the `taa/data/` directory, or update the `root_path` in the corresponding configuration file (`.yaml`) in `taa/configs/`.
-
-## Training
-
-You can train the RARE model using either a single GPU or multiple GPUs with Distributed Data Parallel (DDP).
-
-### Configuration
-
-Training parameters, model settings, and dataset paths are managed through YAML configuration files in `taa/configs/`.
-
-Example configuration (`taa_DAD_yolov10.yaml`):
-```yaml
-model:
-  detector: 'yolov10x'
-  conf_thresh: 0.10
-  opticalflow: 'None'
-
-train:
-  num_epochs: 100
-  batch_size: 2
-  optimizer: 'SGD'
-  learning_rate: 5e-2
-
-dataset:
-  name: 'DAD'
-  root_path: './taa/data/DAD'
-  img_size: [640, 640]
-  fps: 20.0
-```
-
-### Single-GPU Training
-
-Run the `main_taa.py` script to start training on a single GPU.
+### 2. Install
 
 ```bash
-python main_taa.py
+git clone https://github.com/AliLan/TCL-team.git
+cd TCL-team
+pip install torch torchvision            # a CUDA build that matches your GPU
+pip install -e . --no-deps               # installs the bundled ultralytics (YOLOv10)
+pip install "huggingface-hub==0.23.2" safetensors h5py py-cpuinfo thop pyyaml scipy scikit-learn opencv-python tqdm
+python tests/test_colab_changes.py       # should print several "ok test_..." lines
 ```
-The script will use the default configuration specified within it (`taa/configs/taa_DAD_yolov10.yaml`).
 
-### Multi-GPU Training (DDP)
+`requirements.txt` is the official file (it pins PyTorch 2.0.1). We used newer PyTorch builds,
+which recent GPUs need. `huggingface-hub` must stay at 0.23.2 so that
+`YOLOv10.from_pretrained('jameslahm/yolov10x')` can download the detector weights.
 
-For faster training on multiple GPUs, use the `main_taa_ddp.py` script.
+### 3. Get the dataset
+
+The dataset is not in this repository.
+
+1. Download the DAD videos from the dataset authors:
+   [smallcorgi/Anticipating-Accidents](https://github.com/smallcorgi/Anticipating-Accidents).
+2. Download the object annotations from the link in the same README.
+3. Extract frames with `scripts/extract_frames.py` (set `DATA` at the top of the file), or let
+   the Colab notebook do it. The loader expects:
+
+```
+DAD/
+├── frames/{training,testing}/{positive,negative}/<video_id>/000001.jpg … 000100.jpg
+└── annotation/<video_id>.txt      # frame track_id class x1 y1 x2 y2 is_related
+```
+
+Expected counts: 455 positive and 829 negative training clips, 165 positive and 301 negative
+test clips. Our train/validation lists are already in `taa/data_splits/`. To regenerate them:
 
 ```bash
-python main_taa_ddp.py
+python taa/_taa_tools/make_dad_split.py --root /path/to/DAD --out taa/data_splits
 ```
-This will launch a DDP training session using the settings in the configuration file, including the list of `gpu_ids`.
 
-## Evaluation
+### 4. Train
 
-To evaluate a trained model, use the `evaluate_taa.py` script. Make sure to specify the path to the model checkpoint.
-
-1.  Open `evaluate_taa.py`.
-2.  Set the `config` file path and the `checkpoint_path`.
-3.  Run the script:
+Set `dataset.root_path` and `logging.output_dir` in `taa/configs/taa_DAD_colab.yaml`, then:
 
 ```bash
-python evaluate_taa.py
+python main_taa.py taa/configs/taa_DAD_colab.yaml
 ```
 
-The script will load the model and the test dataset, compute the loss, and calculate evaluation metrics such as Average Precision (AP) and mean Time-to-Accident (mTTA).
+To run the other experiments, change these fields (the exact config of every run is in
+`results/experiments/<run>/config.yaml`):
+
+| Run | Change |
+|---|---|
+| Track A | `loss.focal_gamma: 2.0` |
+| Track B | `loss.lambda_attn: 0`, `model.obj_self_attn: true` |
+| A + B | all three of the above |
+| w/o L_R | `loss.lambda_attn: 0` |
+| w/o F_backbone | `model.obj_feats_mode: 'p3p4p5'` |
+| w/o F_neck | `model.obj_feats_mode: 'backbone'` |
+
+One run takes about 19 hours on an RTX 5070 (57 min/epoch) or about 10 hours on a Colab L4.
+Training resumes from `latest.pth` if it is interrupted.
+
+### 5. Evaluate and measure speed
+
+```bash
+python eval_ckpt.py --config CFG.yaml --ckpt OUT_DIR/checkpoints/best_model.pth \
+    --split testing --out results/my_run_test
+python taa/_taa_tools/bench_speed.py --config CFG.yaml \
+    --ckpt OUT_DIR/checkpoints/best_model.pth --clips 2 --out speed.json
+```
+
+`eval_ckpt.py` writes `my_run_test.json` (AP, mTTA, TTA@R80) and `my_run_test.npz`
+(per-clip scores, used to compute results without the dark clips). Expected output for the
+baseline: AP ≈ 0.62, mTTA ≈ 2.3 s.
+
+### Running on Google Colab
+
+[`notebooks/RARE_Colab_Reproduction_v2.ipynb`](notebooks/RARE_Colab_Reproduction_v2.ipynb)
+runs the whole pipeline: it clones the official code at `179e3b4`, applies our changes as a
+patch, extracts frames, runs a 5-minute smoke test, trains, evaluates and benchmarks. Set `RUN`
+and `SEED` in §1 and run the sections in order. The notebook's comments are in Chinese.
+
+## Model checkpoints
+
+Checkpoints are about 190 MB each and are not stored in git.
+<!-- TODO: add a Google Drive or Hugging Face link to best_model.pth for each run -->
 
 ## Citation
 
-If you find this work useful for your research, please cite our paper:
-
 ```bibtex
-@misc{song2025realtimetrafficaccidentanticipation,
-      title={Real-time Traffic Accident Anticipation with Feature Reuse}, 
-      author={Inpyo Song and Jangwon Lee},
-      year={2025},
-      eprint={2505.17449},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2505.17449}, 
+@inproceedings{song2025rare,
+  title     = {Real-time Traffic Accident Anticipation with Feature Reuse},
+  author    = {Song, Inpyo and Lee, Jangwon},
+  booktitle = {IEEE International Conference on Image Processing (ICIP)},
+  year      = {2025}
 }
 ```
+
+DAD: F.-H. Chan, Y.-T. Chen, Y. Xiang, M. Sun, "Anticipating accidents in dashcam videos,"
+ACCV 2016.

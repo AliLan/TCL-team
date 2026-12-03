@@ -171,3 +171,33 @@ taa/_visualization
 taa/_visualizations
 taa/_demo
 taa/_demo_w_score
+# ---- CECS 551 (TCL team) ----------------------------------------------------
+# Datasets, extracted frames and features: download them, never commit them
+Data/
+data/
+taa/data/
+*.mp4
+*.avi
+*.zip
+*.tar
+*.tar.gz
+*.npz
+# Model checkpoints (~190 MB each): shared by link, not in git
+checkpoints/
+*.pth
+*.ckpt
+# Raw training logs and process files
+*_stdout*.log
+*_stderr*.log
+*.pid
+train_log.csv
+queue_status.log
+# Local environments, notebooks cache, secrets
+.venv/
+venv/
+.ipynb_checkpoints/
+.env
+*.key
+credentials*.json
+# Results we *do* keep live under results/
+!results/**
