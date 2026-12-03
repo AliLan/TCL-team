@@ -1,0 +1,58 @@
+# CECS 551 reproduction config (single GPU, Colab). The notebook overrides the marked fields per run.
+model:
+  detector: 'yolov10x'
+  yolo_ft: 'None'
+  conf_thresh: 0.10
+  opticalflow: 'None'
+  obj_feats_mode: 'backbone'   # paper's full model. Table 3 ablations: 'backbone' = w/o F_neck, 'p3p4p5' = w/o F_backbone
+  obj_self_attn: false         # Track B: masked per-clip object self-attention (zero-init)
+  obj_self_attn_heads: 4
+  grad_checkpoint: true
+
+train:
+  seed: 0                      # notebook
+  num_epochs: 20               # fixed schedule, no early stopping
+  batch_size: 2
+  eval_batch_size: 1           # validation clips scored one at a time (see eval_ckpt.py)
+  num_workers: 2
+  optimizer: 'SGD'
+  learning_rate: 5e-2
+  scheduler: 'ReduceLROnPlateau'   # steps on validation loss
+  resume: False
+  resume_path: ''
+
+loss:
+  name: 'AdaLEA'
+  lambda_temporal: 0.
+  lambda_attn: 10              # ranking loss weight (paper gamma = 10). 0 = w/o L_R
+  iou_thresh: 0.5
+  gamma: 5.0                   # AdaLEA
+  focal_gamma: 0.0             # Track A: 2.0
+
+dataset:
+  name: 'DAD'
+  root_path: 'D:/Anticipation/Anticipation/Data/DAD'
+  hdf5: False
+  img_size: [640, 640]
+  fps: 20.0
+  toa: 90
+  train_list: 'D:/Anticipation/rare_colab_patch/taa/data_splits/dad_train.txt'
+  val_list: 'D:/Anticipation/rare_colab_patch/taa/data_splits/dad_val.txt'
+
+distributed:
+  enabled: false
+  world_size: 1
+  gpu_ids: [0]
+  backend: 'nccl'
+  master_addr: 'localhost'
+  master_port: '12355'
+
+logging:
+  log_interval: 100
+  save_interval: 1
+  output_dir: 'D:/Anticipation/runs_v2/no_neck_s0'
+
+colab:
+  run: no_neck
+  seed: 0
+  machine: local RTX 5070

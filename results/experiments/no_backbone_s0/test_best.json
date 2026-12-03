@@ -1,0 +1,12 @@
+{
+  "ap": 0.5848437393544775,
+  "mtta": 2.583940424472804,
+  "tta_r80": 3.005892255892256,
+  "ckpt": "D:\\Anticipation\\runs_v2\\no_backbone_s0\\checkpoints\\best_model.pth",
+  "epoch": 17,
+  "split": "testing",
+  "list": null,
+  "n_clips": 466,
+  "n_pos": 165,
+  "gpu": "NVIDIA GeForce RTX 5070"
+}

@@ -1,0 +1,24 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070",
+  "torch": "2.7.0+cu128",
+  "batch_size": 1,
+  "frames_per_clip": 100,
+  "timed_clips": 3,
+  "fp32": {
+    "ms_per_frame": 20.7,
+    "fps": 48.3,
+    "detector_ms_per_frame": 15.6,
+    "head_ms_per_frame": 5.1
+  },
+  "fp16_autocast": {
+    "ms_per_frame": 22.77,
+    "fps": 43.9,
+    "detector_ms_per_frame": 15.92,
+    "head_ms_per_frame": 6.86
+  },
+  "paper": {
+    "ms_per_frame": 13.6,
+    "fps": 73.3,
+    "gpu": "RTX 6000 Ada"
+  }
+}
