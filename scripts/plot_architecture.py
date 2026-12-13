@@ -26,7 +26,7 @@ arr(23.8,21.5,28.6,14); arr(23.8,15.7,28.6,12); arr(23.8,9.7,28.6,9)
 box(45,6,13,11,'Object\nself-attention\n(Track B)',fc='#e6f7f2',ec=B,lw=1.2,ls='--')
 arr(42.3,11.5,44.6,11.5)
 # scene-object attention
-box(61,9,13,16,'Scene–object\nmulti-head\nattention\n(scores $s^n$)')
+box(61,9,13,16,'Scene-object\nmulti-head\nattention\n(scores $s^n$)')
 arr(58.3,11.5,60.6,13); arr(42.3,25,60.6,21)
 # queue+classifier
 box(77,13,10,8,'Frame queue\n+ 2-layer\nclassifier')
