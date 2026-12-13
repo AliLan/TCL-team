@@ -1,7 +1,7 @@
 # Reproducing and Extending RARE for Real-Time Traffic Accident Anticipation
 
 **CECS 551 Advanced Artificial Intelligence, Fall 2026, CSULB · Team TCL**
-Lihua Lan, Christopher Escobar, Thuan Nguyen
+Lihua Lan, Christopher Escobar, Khanh Thuan Nguyen
 
 This repository reproduces **RARE** (Real-time Accident anticipation with Reused Embeddings),
 from *Real-time Traffic Accident Anticipation with Feature Reuse* (Song & Lee, ICIP 2025,
@@ -47,7 +47,7 @@ test clips, are in [`results/RESULTS.md`](results/RESULTS.md).
 
 | # | Official code | This repository | File |
 |---|---|---|---|
-| 1 | Ground-truth boxes stay at the original video resolution and are compared with 640×640 detections, so only 0.6% of boxes match and L_R has almost no effect | Boxes are scaled to 640×640 per clip and flipped together with the image (85% match) | `taa/dataset/DAD.py` |
+| 1 | Ground-truth boxes stay at the original video resolution and are compared with 640×640 detections, so only 0.2% of accident-related boxes match a detection (1 of 628, IoU > 0.5) and L_R has almost no effect | Boxes are scaled to 640×640 per clip and flipped together with the image (66.6% match, 418 of 628; measured on 20 positive test clips) | `taa/dataset/DAD.py` |
 | 2 | Best epoch is picked on the test set | 193-clip validation split carved from the training set; epoch picked on validation, test scored once; LR scheduler uses validation loss | `taa/_taa_tools/make_dad_split.py`, `taa/data_splits/`, `main_taa.py` |
 | 3 | AdaLEA's Φ(e−1) is always 0 | Uses the previous epoch's validation mTTA, as the paper describes | `taa/model/taa_yolov10.py` |
 | 4 | — | Option for focal loss (Track A): `loss.focal_gamma` | `taa/model/taa_yolov10.py` |
@@ -78,10 +78,12 @@ schedule, and a newer PyTorch version than the one pinned in `requirements.txt`.
 ├── scripts/
 │   ├── extract_frames.py        # DAD/CCD videos → frame folders
 │   ├── run_queue.ps1            # runs all 8 experiments in sequence on a local Windows GPU
-│   └── summarize.py             # builds results/RESULTS.md and results.csv
+│   ├── summarize.py             # builds RESULTS.md and results.csv from the run folders
+│   └── plot_val_curves.py       # Fig. 3 of the report: validation AP / mTTA per epoch
 ├── results/
 │   ├── RESULTS.md, results.csv  # summary tables
-│   ├── experiments/<run>/       # config, per-epoch metrics, test result, speed
+│   ├── experiments/<run>/       # config, per-epoch metrics, test result, per-clip test scores, speed
+│   ├── fig3_val_curves.png      # validation curves of the main runs
 │   └── phase3_eda/              # dataset analysis figures and statistics
 └── docs/                        # architecture figure and the original README
 ```
@@ -107,7 +109,8 @@ python tests/test_colab_changes.py       # should print several "ok test_..." li
 ```
 
 `requirements.txt` is the official file (it pins PyTorch 2.0.1). We used newer PyTorch builds,
-which recent GPUs need. `huggingface-hub` must stay at 0.23.2 so that
+which recent GPUs need: all results in `results/` come from PyTorch 2.7.0 with CUDA 12.8 on one
+NVIDIA GeForce RTX 5070 (Windows). `huggingface-hub` must stay at 0.23.2 so that
 `YOLOv10.from_pretrained('jameslahm/yolov10x')` can download the detector weights.
 
 ### 3. Get the dataset
@@ -169,12 +172,46 @@ python taa/_taa_tools/bench_speed.py --config CFG.yaml \
 (per-clip scores, used to compute results without the dark clips). Expected output for the
 baseline: AP ≈ 0.62, mTTA ≈ 2.3 s.
 
+### 6. Rebuild the result tables and figure from the saved runs
+
+Every run folder under `results/experiments/` keeps the files needed to recompute the tables
+without the dataset or checkpoints: `epoch_log.txt` and `eval_log.csv` (validation metrics per
+epoch), `test_best.json` (the one-time test result) and `test_best.npz` (per-clip test scores).
+
+```bash
+python scripts/summarize.py results/experiments   # writes RESULTS.md and results.csv into that folder
+python scripts/plot_val_curves.py                  # writes results/fig3_val_curves.png
+```
+
+`summarize.py` uses `test_best.npz` and `taa/data_splits/dad_test_dark.txt` to compute the
+results without the 17 dark test clips. `scripts/run_queue.ps1` has the Windows paths we used
+(`D:\Anticipation\...`) at the top; change `$root`, `$repo` and `$py` before running it.
+
 ### Running on Google Colab
 
 [`notebooks/RARE_Colab_Reproduction_v2.ipynb`](notebooks/RARE_Colab_Reproduction_v2.ipynb)
 runs the whole pipeline: it clones the official code at `179e3b4`, applies our changes as a
 patch, extracts frames, runs a 5-minute smoke test, trains, evaluates and benchmarks. Set `RUN`
 and `SEED` in §1 and run the sections in order. The notebook's comments are in Chinese.
+
+## Upstream files not used in this project
+
+These files come from the official RARE repository and are kept unchanged so that
+`git diff 93cac8e` stays clean. None of our results depend on them.
+
+| File or folder | What it is |
+|---|---|
+| `main_taa_ddp.py`, `evaluate_taa_ddp.py` | multi-GPU (DDP) training and evaluation of the official code |
+| `evaluate_taa.py` | official evaluation script (we use `eval_ckpt.py`) |
+| `main_simplebaseline_ddp.py`, `taa/model/simple_baseline.py`, `taa/configs/taa_DAD_simplebaseline.yaml` | the paper's simple baseline model |
+| `taa/model/taa_yolov10_neuflow.py`, `taa/model/NeuFlow/` | variant with NeuFlow optical flow |
+| `taa/model/taa_yolov10_track.py` | variant with object tracking |
+| `taa/configs/taa_CCD_yolov10.yaml`, `taa/configs/taa_ROL_yolov10.yaml`, `taa/dataset/CCD.py`, `ccd_check.py` | configs and loaders for the CCD and ROL datasets |
+| `taa/configs/taa_DAD_yolov10.yaml` | official DAD config (4 GPUs); our runs use `taa_DAD_colab.yaml` |
+| `taa/dataset/DAD_hdf5.py`, `taa/_taa_tools/*hdf5*.py`, `*_visualize_gt.py`, `CCD_split.py`, `DAD_frame_check.py` | HDF5 conversion and visualization helpers |
+| `taa/paper/`, `flops.py` | scripts for the paper's feature analysis, timing and FLOPs |
+| `app.py`, `taa/demo_visualization.py`, `taa/model/infer.py` | demo and inference helpers |
+| `ultralytics/`, `z_Yolov10_README.md` | YOLOv10 code (AGPL-3.0) and its README, used as the detector |
 
 ## Model checkpoints
 

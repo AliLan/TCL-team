@@ -9,7 +9,8 @@ import numpy as np
 sys.path.insert(0, os.getcwd())
 from eval_ckpt import metrics_from_scores  # noqa: E402
 
-ROOT = r'D:\Anticipation\runs_v2'
+# Folder that holds one sub-folder per run; pass it as the first argument or set RUNS_ROOT.
+ROOT = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('RUNS_ROOT', r'D:\Anticipation\runs_v2')
 RUNS = [('baseline_s0', 'RARE baseline (ours)'), ('focal_s0', 'Track A: + focal loss'),
         ('selfattn_s0', 'Track B: learned self-attn, no L_R'), ('focal_selfattn_s0', 'A + B'),
         ('no_rank_s0', 'Table 3 (b) w/o L_R'), ('no_backbone_s0', 'Table 3 (c) w/o F_backbone'),

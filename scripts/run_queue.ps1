@@ -1,5 +1,6 @@
 # Runs the CECS 551 DAD experiments one after another on the local GPU.
 # For each run: train 20 epochs (auto-resumes from latest.pth), then score best_model.pth once on test.
+# Edit $root (run folders), $repo (this repository) and $py (Python with the requirements) before use.
 # Progress: D:\Anticipation\runs_v2\queue_status.log
 param([int]$WaitPid = 0)
 $ErrorActionPreference = 'Continue'
