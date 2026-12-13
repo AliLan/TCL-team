@@ -79,11 +79,15 @@ schedule, and a newer PyTorch version than the one pinned in `requirements.txt`.
 │   ├── extract_frames.py        # DAD/CCD videos → frame folders
 │   ├── run_queue.ps1            # runs all 8 experiments in sequence on a local Windows GPU
 │   ├── summarize.py             # builds RESULTS.md and results.csv from the run folders
-│   └── plot_val_curves.py       # Fig. 3 of the report: validation AP / mTTA per epoch
+│   ├── plot_val_curves.py       # validation AP / mTTA per epoch (report Fig. 5)
+│   ├── analyze_test_scores.py   # official metric in NumPy, paired bootstrap CIs, PR / TTA curves (Table IV, Fig. 4)
+│   ├── plot_risk_analysis.py    # per-frame risk curves and attention entropy (Figs. 6, 7)
+│   └── plot_architecture.py     # model diagram with Track A / B and our fixes (Fig. 2)
 ├── results/
 │   ├── RESULTS.md, results.csv  # summary tables
 │   ├── experiments/<run>/       # config, per-epoch metrics, test result, per-clip test scores, speed
-│   ├── fig3_val_curves.png      # validation curves of the main runs
+│   ├── bootstrap_ci.json        # 95% bootstrap intervals for every run and difference
+│   ├── fig*.png                 # figures of the report
 │   └── phase3_eda/              # dataset analysis figures and statistics
 └── docs/                        # architecture figure and the original README
 ```
@@ -181,7 +185,15 @@ epoch), `test_best.json` (the one-time test result) and `test_best.npz` (per-cli
 ```bash
 python scripts/summarize.py results/experiments   # writes RESULTS.md and results.csv into that folder
 python scripts/plot_val_curves.py                  # writes results/fig3_val_curves.png
+python scripts/analyze_test_scores.py              # bootstrap_ci.json and fig_pr_tta.png (no torch needed)
+python scripts/plot_risk_analysis.py               # fig_risk_curves.png and fig_attn_entropy.png
+python scripts/plot_architecture.py                # docs/fig_architecture_tracks.png
 ```
+
+`analyze_test_scores.py` re-implements the official metric (`taa/util/metrics.py`) in NumPy and
+prints it next to `test_best.json` for every run, so you can check that it matches before
+reading the bootstrap intervals (2,000 stratified, paired resamples of the 466 test clips).
+`attn_entropy.csv` (Track B runs) was copied from the training logs.
 
 `summarize.py` uses `test_best.npz` and `taa/data_splits/dad_test_dark.txt` to compute the
 results without the 17 dark test clips. `scripts/run_queue.ps1` has the Windows paths we used
