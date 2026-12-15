@@ -17,7 +17,7 @@ features, without neck features).
 
 The model code builds on the authors' implementation,
 [Songinpyo/RARE-ICIP2025](https://github.com/Songinpyo/RARE-ICIP2025) at commit `179e3b4`.
-The first commit of this repository is an unmodified copy of that code, so `git diff 93cac8e`
+The first commit of this repository is an unmodified copy of that code, so `git diff 9bf0c2b`
 shows exactly what we changed. The original README is kept in
 [`docs/RARE_upstream_README.md`](docs/RARE_upstream_README.md).
 
@@ -209,7 +209,7 @@ and `SEED` in §1 and run the sections in order. The notebook's comments are in 
 ## Upstream files not used in this project
 
 These files come from the official RARE repository and are kept unchanged so that
-`git diff 93cac8e` stays clean. None of our results depend on them.
+`git diff 9bf0c2b` stays clean. None of our results depend on them.
 
 | File or folder | What it is |
 |---|---|
